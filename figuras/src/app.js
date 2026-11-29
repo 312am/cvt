@@ -181,6 +181,9 @@ function normalize(f) {
   if (!Array.isArray(f.images)) f.images = f.image ? [f.image] : [];
   f.images = f.images.filter(Boolean);
   f.image = f.images[0] || '';
+  // Con desglose de costo, el precio es siempre el costo final probable
+  const r = f.status !== 'owned' && f.cost && costRange(f.cost);
+  if (r) f.price = r.prob;
   return f;
 }
 function loadState(data) {
@@ -215,6 +218,27 @@ function money(n) {
   } catch { return '$' + (n || 0).toFixed(2); }
 }
 const remaining = (f) => Math.max(0, num(f.price) - num(f.paid));
+const round2 = (n) => Math.round(n * 100) / 100;
+
+// Costo estimado: precio base + envío (rango) + impuestos (% sobre base+envío, o monto fijo)
+function costRange(c) {
+  if (!c || !(num(c.base) > 0)) return null;
+  const base = num(c.base);
+  let a = num(c.shipMin), b = c.shipMax === '' || c.shipMax == null ? a : num(c.shipMax);
+  if (b < a) [a, b] = [b, a];
+  const tax = (ship) => (c.taxMode === 'amt' ? num(c.tax) : (base + ship) * num(c.tax) / 100);
+  const min = round2(base + a + tax(a));
+  const max = round2(base + b + tax(b));
+  return { min, max, prob: round2((min + max) / 2) };
+}
+// Rango del costo total de una figura (si no hay desglose, min = max = precio)
+function figRange(f) {
+  const r = f.status !== 'owned' && costRange(f.cost);
+  if (r) return r;
+  const p = num(f.price);
+  return { min: p, max: p, prob: p };
+}
+const moneyRange = (r) => (Math.abs(r.max - r.min) < 0.5 ? money(r.prob) : `${money(r.min)} – ${money(r.max)}`);
 
 const MONTHS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 function fmtMonth(ym) {
@@ -266,10 +290,11 @@ function render() {
   $('#c-money').textContent = state.figures.filter((f) => f.status !== 'wish' && remaining(f) > 0).length;
 
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-  $('#toolbar').hidden = tab === 'money';
+  $('#toolbar').hidden = tab === 'money' || tab === 'agenda';
   $('#fab').hidden = false;
 
   if (tab === 'money') return renderMoney();
+  if (tab === 'agenda') return renderAgenda();
   renderGrid();
 }
 
@@ -331,7 +356,7 @@ function cardHTML(f) {
   return `
     <article class="card" data-id="${f.id}">
       <div class="thumb">${thumbHTML(f)}
-        ${f.image ? '<button class="zoom" data-act="zoom" title="Ver imagen">⤢</button>' : ''}
+        ${f.image ? '<button class="zoom" data-act="zoom" title="Ver imagen">⤢</button><button class="zoom z2" data-act="carousel" title="Carrusel de esta figura">🎠</button>' : ''}
         ${f.images.length > 1 ? `<span class="badge imgs" title="${f.images.length} imágenes">📷 ${f.images.length}</span>` : ''}
         ${f.exhibit === false ? '<span class="badge noshow" title="No se exhibe en la vitrina">oculta</span>' : ''}
         ${badge}
@@ -339,10 +364,16 @@ function cardHTML(f) {
       <div class="info">
         <div class="name">${esc(f.name)}</div>
         <div class="sub">${esc([f.series, f.maker].filter(Boolean).join(' · ') || f.store || '—')}</div>
-        ${num(f.price) ? `<div class="price">${money(f.price)}${rest}</div>` : ''}
+        ${num(f.price) ? priceHTML(f, rest) : ''}
       </div>
       ${quick}
     </article>`;
+}
+
+function priceHTML(f, rest) {
+  const r = figRange(f);
+  const ranged = r.max - r.min >= 0.5;
+  return `<div class="price">${ranged ? '≈ ' : ''}${money(f.price)}${rest}</div>${ranged ? `<div class="range">${money(r.min)} – ${money(r.max)}</div>` : ''}`;
 }
 
 function renderMoney() {
@@ -399,11 +430,144 @@ function renderMoney() {
 }
 
 /* ======================================================================
+   Agenda: línea de tiempo de gastos por mes (pre-órdenes y deseadas)
+   ====================================================================== */
+const MONTHS_LONG = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+const ymNow = () => new Date().toISOString().slice(0, 7);
+const ymAdd = (ym, n) => { const [y, m] = ym.split('-').map(Number); const d = new Date(y, m - 1 + n, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+const ymLabel = (ym) => { const [y, m] = ym.split('-'); return `${MONTHS_LONG[+m - 1]} ${y}`; };
+const agendaCfg = () => (state.settings.agenda ||= { preorder: true, wish: true });
+
+// Qué se paga, cuánto (rango) y en qué mes
+function agendaItems() {
+  const cfg = agendaCfg();
+  const now = ymNow();
+  const items = [];
+  for (const f of state.figures) {
+    if (f.status === 'preorder' && cfg.preorder) {
+      const r = figRange(f);
+      const paid = num(f.paid);
+      const amt = { min: Math.max(0, r.min - paid), prob: Math.max(0, r.prob - paid), max: Math.max(0, r.max - paid) };
+      if (amt.max <= 0) continue; // ya pagada
+      const when = f.dueDate ? f.dueDate.slice(0, 7) : f.releaseDate || '';
+      items.push({ f, amt, when, why: f.dueDate ? `vence ${fmtDate(f.dueDate)}` : f.releaseDate ? `sale ${fmtMonth(f.releaseDate)}` : 'sin fecha' });
+    } else if (f.status === 'wish' && cfg.wish) {
+      const amt = figRange(f);
+      items.push({ f, amt, when: f.releaseDate || '', why: f.releaseDate ? `sale ${fmtMonth(f.releaseDate)}` : 'sin fecha' });
+    }
+  }
+  // Lo vencido o ya salido cuenta en el mes actual
+  for (const it of items) { it.late = it.when && it.when < now; if (it.late) it.month = now; else it.month = it.when || 'none'; }
+  return items;
+}
+
+function sumAmt(list) {
+  return list.reduce((a, it) => ({ min: a.min + it.amt.min, prob: a.prob + it.amt.prob, max: a.max + it.amt.max }), { min: 0, prob: 0, max: 0 });
+}
+
+function renderAgenda() {
+  const cfg = agendaCfg();
+  const items = agendaItems();
+  const now = ymNow();
+  const dated = items.filter((it) => it.month !== 'none');
+  const undated = items.filter((it) => it.month === 'none');
+  const pre = sumAmt(items.filter((it) => it.f.status === 'preorder'));
+  const wish = sumAmt(items.filter((it) => it.f.status === 'wish'));
+  const total = sumAmt(items);
+
+  // Meses desde el actual hasta el último con algo (máx. 36)
+  const last = dated.reduce((m, it) => (it.month > m ? it.month : m), now);
+  const months = [];
+  for (let m = now; m <= last && months.length < 36; m = ymAdd(m, 1)) months.push(m);
+  const byMonth = Object.fromEntries(months.map((m) => [m, dated.filter((it) => it.month === m)]));
+  const peak = Math.max(1, ...months.map((m) => sumAmt(byMonth[m]).max));
+
+  const bars = months.map((m) => {
+    const list = byMonth[m];
+    const p = sumAmt(list.filter((it) => it.f.status === 'preorder')).prob;
+    const w = sumAmt(list.filter((it) => it.f.status === 'wish')).prob;
+    const [y, mm] = m.split('-');
+    return `<button class="abar ${list.length ? '' : 'empty'}" data-month="${m}" title="${ymLabel(m)}: ${money(p + w)}">
+      <span class="abar-amt">${list.length ? shortMoney(p + w) : ''}</span>
+      <span class="abar-col">
+        <i class="w" style="height:${(w / peak) * 100}%"></i>
+        <i class="p" style="height:${(p / peak) * 100}%"></i>
+      </span>
+      <span class="abar-lbl">${MONTHS[+mm - 1]}${mm === '01' || m === now ? `<br><small>${y}</small>` : ''}</span>
+    </button>`;
+  }).join('');
+
+  let acc = 0;
+  const section = (key, title, list) => {
+    if (!list.length) return '';
+    const s = sumAmt(list);
+    acc += s.prob;
+    const rows = list
+      .sort((a, b) => (a.f.dueDate || a.f.releaseDate || '').localeCompare(b.f.dueDate || b.f.releaseDate || ''))
+      .map((it) => `
+        <div class="arow ${it.late ? 'late' : ''}" data-id="${it.f.id}">
+          <div class="pthumb" data-act="carousel" title="Ver carrusel" style="${it.f.image ? `background-image:url('${esc(U(it.f.image)).replace(/'/g, '%27')}')` : ''}">${it.f.image ? '' : '◆'}</div>
+          <div class="arow-body" data-act="edit">
+            <div class="arow-name">${esc(it.f.name)}</div>
+            <div class="arow-meta"><span class="dot ${it.f.status}"></span>${it.f.status === 'preorder' ? 'Pre-orden' : 'Deseada'} · ${it.late ? `<span class="late-txt">${it.f.status === 'preorder' ? 'atrasado' : 'ya salió'} (${esc(it.why)})</span>` : esc(it.why)}${it.f.status === 'preorder' && num(it.f.paid) ? ` · pagado ${money(it.f.paid)}` : ''}</div>
+          </div>
+          <div class="arow-amt"><b>${money(it.amt.prob)}</b>${it.amt.max - it.amt.min >= 0.5 ? `<small>${money(it.amt.min)} – ${money(it.amt.max)}</small>` : ''}</div>
+        </div>`).join('');
+    return `
+      <section class="amonth" id="am-${key}">
+        <div class="amonth-head">
+          <h3>${title}</h3>
+          <div class="amonth-tot"><b>${money(s.prob)}</b>${s.max - s.min >= 0.5 ? ` <small>(${money(s.min)} – ${money(s.max)})</small>` : ''}${key !== 'none' ? `<br><small>acumulado ${money(acc)}</small>` : ''}</div>
+        </div>
+        ${rows}
+      </section>`;
+  };
+
+  const sections = months.map((m) => section(m, (m === now ? 'Este mes · ' : '') + ymLabel(m), byMonth[m])).join('') + section('none', 'Sin fecha de salida', undated);
+
+  $('#view').innerHTML = `
+    <div class="agenda-filters">
+      <span class="muted small">Incluir:</span>
+      <button class="show-chip ${cfg.preorder ? 'on' : ''}" data-list="preorder" data-agenda="preorder">Pre-orden</button>
+      <button class="show-chip ${cfg.wish ? 'on' : ''}" data-list="wish" data-agenda="wish">Deseadas</button>
+    </div>
+    <div class="summary agenda-sum">
+      <div class="label">Gasto estimado por venir</div>
+      <div class="amount">${money(total.prob)}</div>
+      <div class="next">${total.max - total.min >= 0.5 ? `Entre ${money(total.min)} y ${money(total.max)} según envío` : '&nbsp;'}</div>
+    </div>
+    <div class="stats two">
+      <div class="stat"><div class="l"><span class="dot preorder"></span>Pre-órdenes por pagar</div><div class="v">${money(pre.prob)}</div></div>
+      <div class="stat"><div class="l"><span class="dot wish"></span>Si compras las deseadas</div><div class="v">${money(wish.prob)}</div></div>
+    </div>
+    ${items.length ? `
+      <div class="achart">${bars}</div>
+      ${sections}` : `<div class="empty"><span class="big">📅</span>Nada pendiente en las listas elegidas.<br><span class="small">Ponle fecha de salida a tus pre-órdenes y deseadas para verlas aquí.</span></div>`}`;
+}
+
+// $12,300 → $12.3k para la gráfica
+function shortMoney(n) {
+  const sym = money(0).replace(/[\d.,\s]/g, '') || '$';
+  if (n >= 1e6) return sym + (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (n >= 1e3) return sym + (n / 1e3).toFixed(n >= 1e4 ? 0 : 1).replace(/\.0$/, '') + 'k';
+  return sym + Math.round(n);
+}
+
+/* ======================================================================
    Acciones
    ====================================================================== */
 const byId = (id) => state.figures.find((f) => f.id === id);
 
 $('#view').addEventListener('click', (e) => {
+  const chip = e.target.closest('[data-agenda]');
+  if (chip) {
+    const cfg = agendaCfg();
+    cfg[chip.dataset.agenda] = !cfg[chip.dataset.agenda];
+    persist(); render();
+    return;
+  }
+  const bar = e.target.closest('.abar');
+  if (bar) { const el = $('#am-' + bar.dataset.month); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
   const host = e.target.closest('[data-id]');
   if (!host) return;
   const f = byId(host.dataset.id);
@@ -411,6 +575,7 @@ $('#view').addEventListener('click', (e) => {
   const act = e.target.closest('[data-act]')?.dataset.act;
 
   if (act === 'zoom') { if (f.image) openViewer(f); return; }
+  if (act === 'carousel') { if (f.image) openShow(f.id, { single: true }); return; }
   if (act === 'arrived') {
     f.status = 'owned';
     f.arrivedAt = Date.now();
@@ -481,6 +646,7 @@ $('#viewer').addEventListener('click', (e) => {
   $('#viewer').close();
 });
 $('#viewer-show').addEventListener('click', (e) => { e.stopPropagation(); $('#viewer').close(); openShow(viewerId); });
+$('#viewer-carousel').addEventListener('click', (e) => { e.stopPropagation(); $('#viewer').close(); openShow(viewerId, { single: true }); });
 
 /* ======================================================================
    Formulario
@@ -520,18 +686,47 @@ $('#gallery').addEventListener('click', (e) => {
   }
 });
 
+function readCost() {
+  return {
+    base: F('base').value === '' ? '' : num(F('base').value),
+    shipMin: F('shipmin').value === '' ? '' : num(F('shipmin').value),
+    shipMax: F('shipmax').value === '' ? '' : num(F('shipmax').value),
+    tax: F('tax').value === '' ? '' : num(F('tax').value),
+    taxMode: F('taxmode').value,
+  };
+}
+// Recalcula el costo final probable mientras escribes
+function syncCost() {
+  const s = F('status').value;
+  const r = s !== 'owned' && costRange(readCost());
+  const out = $('#cost-out');
+  F('price').readOnly = !!r;
+  F('price').classList.toggle('auto', !!r);
+  $('#price-label').textContent = r ? 'Costo final probable' : 'Precio total';
+  if (r) {
+    F('price').value = r.prob;
+    out.innerHTML = `Costo final probable: <b>${money(r.prob)}</b>` + (r.max - r.min >= 0.5 ? `<br><span class="muted">entre ${money(r.min)} y ${money(r.max)}</span>` : '');
+  } else {
+    out.innerHTML = '<span class="muted">Escribe el precio base para calcular el costo final.</span>';
+  }
+}
 function syncStatusFields() {
   const s = F('status').value;
-  $('#w-dates').hidden = s !== 'preorder';
+  $('#w-dates').hidden = s === 'owned';
+  $('#w-due').hidden = s !== 'preorder';
   $('#w-paid').hidden = s === 'wish';
+  $('#w-cost').hidden = s === 'owned';
+  syncCost();
 }
+['base', 'shipmin', 'shipmax', 'tax'].forEach((k) => F(k).addEventListener('input', syncCost));
+F('taxmode').addEventListener('change', syncCost);
 
 function openForm(f) {
   editingId = f ? f.id : null;
   form.reset();
   $('#modal-title').textContent = f ? 'Editar figura' : 'Nueva figura';
   $('#btn-delete').hidden = !f;
-  const d = f || { status: tab === 'money' ? 'preorder' : tab };
+  const d = f || { status: tab === 'money' || tab === 'agenda' ? 'preorder' : tab };
   F('name').value = d.name || '';
   F('series').value = d.series || '';
   F('maker').value = d.maker || '';
@@ -542,6 +737,12 @@ function openForm(f) {
   F('release').value = d.releaseDate || '';
   F('due').value = d.dueDate || '';
   F('notes').value = d.notes || '';
+  const c = d.cost || {};
+  F('base').value = c.base ?? '';
+  F('shipmin').value = c.shipMin ?? '';
+  F('shipmax').value = c.shipMax ?? '';
+  F('tax').value = c.tax ?? '';
+  F('taxmode').value = c.taxMode || state.settings.taxMode || 'pct';
   F('imgurl').value = '';
   F('exhibit').checked = d.exhibit !== false;
   draftImages = [...(d.images || [])];
@@ -559,7 +760,11 @@ form.addEventListener('submit', (e) => {
   if (!name) { F('name').focus(); return; }
   const status = F('status').value;
   let paid = num(F('paid').value);
-  const price = num(F('price').value);
+  const prev = editingId ? byId(editingId) : null;
+  const cost = status === 'owned' ? prev?.cost : readCost();
+  const r = status !== 'owned' && costRange(cost);
+  const price = r ? r.prob : num(F('price').value);
+  if (status !== 'owned') state.settings.taxMode = F('taxmode').value; // recuerda % o $
   // Si es comprada y no indicaste cuánto pagaste, se asume pagada completa
   if (status === 'owned' && F('paid').value === '') paid = price;
 
@@ -571,8 +776,9 @@ form.addEventListener('submit', (e) => {
     store: F('store').value.trim(),
     price,
     paid: status === 'wish' ? 0 : Math.min(paid, price || paid),
-    releaseDate: F('release').value,
-    dueDate: F('due').value,
+    releaseDate: status === 'owned' ? prev?.releaseDate || '' : F('release').value,
+    dueDate: status === 'preorder' ? F('due').value : prev?.dueDate || '',
+    cost: cost && costRange(cost) ? cost : undefined,
     notes: F('notes').value.trim(),
     images: [...draftImages],
     image: draftImages[0] || '',
@@ -587,7 +793,7 @@ form.addEventListener('submit', (e) => {
 
   persist();
   $('#modal').close();
-  if (tab !== 'money') tab = status;
+  if (tab !== 'money' && tab !== 'agenda') tab = status;
   render();
   toast(editingId ? 'Cambios guardados' : 'Figura añadida');
 });
@@ -785,8 +991,28 @@ function showBuildList(keepId) {
   show.i = k >= 0 ? k : 0;
 }
 
-function openShow(startId) {
+// opts.single: carrusel solo con las imágenes de esa figura
+function openShow(startId, opts = {}) {
   const cfg = showCfg();
+  show.single = null;
+  if (opts.single) {
+    const f = byId(startId);
+    if (!f || !f.image) { toast('Esa figura no tiene imágenes'); return; }
+    show.single = f.id;
+    show.list = [f];
+    show.i = 0;
+    show.ptr[f.id] = viewerId === f.id ? viewerIdx : 0;
+    syncShowUI();
+    $('#show').classList.add('single');
+    $('#show-a').className = 'show-img';
+    $('#show-b').className = 'show-img';
+    $('#show').hidden = false;
+    show.playing = true;
+    showPoke();
+    showGo(0, true);
+    return;
+  }
+  $('#show').classList.remove('single');
   // Si pides empezar en una figura de una lista que no estás exhibiendo, se añade esa lista
   const start = startId && byId(startId);
   if (start && !cfg.lists.includes(start.status)) { cfg.lists.push(start.status); persist(); }
@@ -807,6 +1033,8 @@ function openShow(startId) {
 }
 
 function closeShow() {
+  show.single = null;
+  $('#show').classList.remove('single');
   clearTimeout(show.timer);
   clearTimeout(show.idleTimer);
   $('#show').hidden = true;
@@ -850,7 +1078,7 @@ function showGo(i, first) {
   $('#show-sub').textContent = [f.series, f.maker].filter(Boolean).join(' · ');
   const cap = $('#show-cap');
   cap.classList.remove('anim'); void cap.offsetWidth; cap.classList.add('anim');
-  $('#show-count').textContent = `${show.i + 1} / ${n}`;
+  $('#show-count').textContent = show.single ? `Imagen ${k + 1} / ${imgs.length}` : `${show.i + 1} / ${n}`;
 
   // Precarga la siguiente
   const pre = show.list[(show.i + 1) % n];
@@ -886,8 +1114,17 @@ function showPoke() {
 
 $('#btn-show').addEventListener('click', () => openShow());
 $('#show-close').addEventListener('click', closeShow);
-$('#show-prev').addEventListener('click', () => { showGo(show.i - 1); showPoke(); });
-$('#show-next').addEventListener('click', () => { showGo(show.i + 1); showPoke(); });
+// Avanza o retrocede: en el carrusel de una figura cambia de imagen; en la vitrina, de figura
+function showStep(dir) {
+  if (show.single) {
+    const f = show.list[0];
+    if (dir < 0 && show.cur) show.ptr[f.id] = (show.cur.k - 1 + f.images.length) % f.images.length;
+    return showGo(0);
+  }
+  showGo(show.i + dir);
+}
+$('#show-prev').addEventListener('click', () => { showStep(-1); showPoke(); });
+$('#show-next').addEventListener('click', () => { showStep(1); showPoke(); });
 $('#show-play').addEventListener('click', showToggle);
 $('#show-stage').addEventListener('click', () => { if ($('#show').classList.contains('idle')) showPoke(); else showToggle(); });
 $('#show').addEventListener('mousemove', showPoke);
@@ -935,15 +1172,15 @@ $('#show').addEventListener('touchend', (e) => {
   if (touchX === null) return;
   const dx = e.changedTouches[0].clientX - touchX;
   touchX = null;
-  if (Math.abs(dx) > 50) showGo(show.i + (dx < 0 ? 1 : -1));
+  if (Math.abs(dx) > 50) showStep(dx < 0 ? 1 : -1);
 });
 
 function showKeys(e) {
   if ($('#show').hidden || e.target.matches('input, select, textarea')) return;
   const k = e.key;
   if (k === 'Escape') { if (!doc.fullscreenElement) closeShow(); }
-  else if (k === 'ArrowRight') showGo(show.i + 1);
-  else if (k === 'ArrowLeft') showGo(show.i - 1);
+  else if (k === 'ArrowRight') showStep(1);
+  else if (k === 'ArrowLeft') showStep(-1);
   else if (k === 'ArrowUp' || k === 'ArrowDown') showGo(show.i); // otra imagen de la misma figura
   else if (k === ' ') { e.preventDefault(); showToggle(); }
   else if (k === 'f' || k === 'F') $('#show-fs').click();
